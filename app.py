@@ -2,7 +2,8 @@
 mysql+pymysql://user:password@localhost/student_portal"""
 import os
 from flask import Flask, jsonify, request, send_from_directory
-from sqlalchemy import ForeignKey, UniqueConstraint, create_engine, select
+from sqlalchemy import ForeignKey, String, UniqueConstraint, create_engine, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 app = Flask(__name__, static_folder="static")
@@ -16,17 +17,17 @@ class Base(DeclarativeBase):
 class Student(Base):
     __tablename__ = "students"
     id: Mapped[int] = mapped_column(primary_key=True)
-    roll_no: Mapped[str] = mapped_column(unique=True)
-    name: Mapped[str]
-    email: Mapped[str]
+    roll_no: Mapped[str] = mapped_column(String(20), unique=True)
+    name: Mapped[str] = mapped_column(String(100))
+    email: Mapped[str] = mapped_column(String(120))
     semester: Mapped[int]
 
 
 class Course(Base):
     __tablename__ = "courses"
     id: Mapped[int] = mapped_column(primary_key=True)
-    code: Mapped[str] = mapped_column(unique=True)
-    title: Mapped[str]
+    code: Mapped[str] = mapped_column(String(20), unique=True)
+    title: Mapped[str] = mapped_column(String(120))
     credit_hours: Mapped[int]
 
 
@@ -70,17 +71,34 @@ def list_students():
 
 @app.post("/api/students")
 def add_student():
-    d = request.get_json(silent=True) or {}
-    if not all(str(d.get(k, "")).strip() for k in ("roll_no", "name", "email", "semester")):
-        return err("Roll number, name, email and semester are required.")
-    if "@" not in d["email"]:
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return err("Expected a JSON object.")
+    fields = {"roll_no": 20, "name": 100, "email": 120}
+    for field, limit in fields.items():
+        value = d.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit:
+            return err(f"{field} must be a non-empty string of at most {limit} characters.")
+    email = d["email"].strip()
+    if email.count("@") != 1 or not all(email.split("@")) or any(ch.isspace() for ch in email):
         return err("Enter a valid email address.")
+    raw_semester = d.get("semester")
+    if type(raw_semester) is int:
+        semester = raw_semester
+    elif isinstance(raw_semester, str) and raw_semester.strip() in list("12345678"):
+        semester = int(raw_semester)
+    else:
+        return err("Semester must be a whole number from 1 to 8.")
+    if not 1 <= semester <= 8:
+        return err("Semester must be a whole number from 1 to 8.")
     with Session(engine) as s:
-        if s.scalar(select(Student).where(Student.roll_no == d["roll_no"].strip())):
-            return err("A student with this roll number already exists.", 409)
-        st = Student(roll_no=d["roll_no"].strip(), name=d["name"].strip(), email=d["email"].strip(), semester=int(d["semester"]))
+        st = Student(roll_no=d["roll_no"].strip(), name=d["name"].strip(), email=email, semester=semester)
         s.add(st)
-        s.commit()
+        try:
+            s.commit()
+        except IntegrityError:
+            s.rollback()
+            return err("A student with this roll number already exists.", 409)
         return jsonify({"id": st.id}), 201
 
 
@@ -112,21 +130,28 @@ def student_enrollments(sid):
 
 @app.post("/api/students/<int:sid>/enrollments")
 def enroll(sid):
-    d = request.get_json(silent=True) or {}
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict) or type(d.get("course_id")) is not int or d["course_id"] <= 0:
+        return err("course_id must be a positive integer.")
     with Session(engine) as s:
-        if not s.get(Student, sid) or not s.get(Course, d.get("course_id")):
+        if not s.get(Student, sid) or not s.get(Course, d["course_id"]):
             return err("Student or course not found.", 404)
         if s.scalar(select(Enrollment).where(Enrollment.student_id == sid, Enrollment.course_id == d["course_id"])):
             return err("Already enrolled in this course.", 409)
         s.add(Enrollment(student_id=sid, course_id=d["course_id"]))
-        s.commit()
+        try:
+            s.commit()
+        except IntegrityError:
+            s.rollback()
+            return err("Enrollment could not be created (duplicate or missing record).", 409)
         return "", 201
 
 
 @app.patch("/api/enrollments/<int:eid>")
 def set_marks(eid):
-    marks = (request.get_json(silent=True) or {}).get("marks")
-    if not isinstance(marks, int) or not 0 <= marks <= 100:
+    data = request.get_json(silent=True)
+    marks = data.get("marks") if isinstance(data, dict) else None
+    if type(marks) is not int or not 0 <= marks <= 100:
         return err("Marks must be a whole number from 0 to 100.")
     with Session(engine) as s:
         e = s.get(Enrollment, eid)
@@ -143,4 +168,4 @@ def index():
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5001)
+    app.run(debug=False, port=5001)
